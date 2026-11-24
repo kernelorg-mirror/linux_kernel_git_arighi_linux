@@ -8,6 +8,9 @@
  */
 #ifdef CONFIG_SCHED_CLASS_EXT
 
+/* The root scheduler admits blocked proxy donors, see %SCX_OPS_ENQ_BLOCKED */
+DECLARE_STATIC_KEY_FALSE(__scx_enq_blocked);
+
 void scx_tick(struct rq *rq);
 void init_scx_entity(struct sched_ext_entity *scx);
 void scx_pre_fork(struct task_struct *p);
@@ -20,7 +23,6 @@ void scx_rq_deactivate(struct rq *rq);
 int scx_check_setscheduler(struct task_struct *p, int policy);
 bool task_should_scx(int policy);
 bool scx_allow_ttwu_queue(const struct task_struct *p);
-bool __scx_allow_proxy_exec(const struct task_struct *p);
 void scx_proxy_donor_start(struct rq *rq);
 void scx_proxy_reenqueue_retry(struct rq *rq, struct task_struct *next);
 void init_sched_ext_class(void);
@@ -28,8 +30,8 @@ void __scx_update_idle(struct rq *rq, bool idle, bool do_notify);
 
 static inline bool scx_allow_proxy_exec(const struct task_struct *p)
 {
-	if (scx_enabled())
-		return __scx_allow_proxy_exec(p);
+	if (scx_enabled() && !static_branch_unlikely(&__scx_enq_blocked))
+		return p->sched_class != &ext_sched_class;
 
 	return true;
 }
