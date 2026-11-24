@@ -769,8 +769,6 @@ change:
 
 	p->sched_reset_on_fork = reset_on_fork;
 
-	scx_prepare_setscheduler(p, policy);
-
 	scoped_guard (sched_change, p, queue_flags) {
 
 		if (!(attr->sched_flags & SCHED_FLAG_KEEP_PARAMS)) {

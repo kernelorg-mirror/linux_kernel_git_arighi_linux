@@ -325,6 +325,19 @@ void sched_core_enqueue(struct rq *rq, struct task_struct *p)
 	rb_add(&p->core_node, &rq->core_tree, rb_sched_core_less);
 }
 
+/*
+ * Called when the last task leaves @rq, while @rq still counts @nr_running
+ * tasks. If the cpu is in forced idle state, reschedule to create an
+ * accounting edge for forced idle, and re-examine whether the core is still
+ * in forced idle state.
+ */
+static void sched_core_forceidle_resched(struct rq *rq, unsigned int nr_running)
+{
+	if (rq->nr_running == nr_running && rq->core->core_forceidle_count &&
+	    rq->curr == rq->idle)
+		resched_curr(rq);
+}
+
 void sched_core_dequeue(struct rq *rq, struct task_struct *p, int flags)
 {
 	if (p->se.sched_delayed)
@@ -346,14 +359,9 @@ void sched_core_dequeue(struct rq *rq, struct task_struct *p, int flags)
 		rq->core_dl_server = NULL;
 	}
 
-	/*
-	 * Migrating the last task off the cpu, with the cpu in forced idle
-	 * state. Reschedule to create an accounting edge for forced idle,
-	 * and re-examine whether the core is still in forced idle state.
-	 */
-	if (!(flags & DEQUEUE_SAVE) && rq->nr_running == 1 &&
-	    rq->core->core_forceidle_count && rq->curr == rq->idle)
-		resched_curr(rq);
+	/* Migrating the last task off the cpu. */
+	if (!(flags & DEQUEUE_SAVE))
+		sched_core_forceidle_resched(rq, 1);
 }
 
 /*
@@ -568,6 +576,8 @@ void sched_core_put(void)
 static inline void sched_core_enqueue(struct rq *rq, struct task_struct *p) { }
 static inline void
 sched_core_dequeue(struct rq *rq, struct task_struct *p, int flags) { }
+static inline void
+sched_core_forceidle_resched(struct rq *rq, unsigned int nr_running) { }
 static inline bool sched_core_idle_needs_pick(struct rq *rq) { return false; }
 
 #endif /* !CONFIG_SCHED_CORE */
@@ -2283,15 +2293,19 @@ void deactivate_task(struct rq *rq, struct task_struct *p, int flags)
 	dequeue_task(rq, p, flags);
 }
 
+static inline bool task_state_contributes_to_load(unsigned long task_state)
+{
+	return (task_state & TASK_UNINTERRUPTIBLE) &&
+	       !(task_state & TASK_NOLOAD) &&
+	       !(task_state & TASK_FROZEN);
+}
+
 static bool dequeue_block_task(struct rq *rq, struct task_struct *p,
 			       unsigned long task_state)
 {
 	int flags = DEQUEUE_NOCLOCK;
 
-	p->sched_contributes_to_load =
-		(task_state & TASK_UNINTERRUPTIBLE) &&
-		!(task_state & TASK_NOLOAD) &&
-		!(task_state & TASK_FROZEN);
+	p->sched_contributes_to_load = task_state_contributes_to_load(task_state);
 
 	if (unlikely(is_special_task_state(task_state)))
 		flags |= DEQUEUE_SPECIAL;
@@ -3841,6 +3855,22 @@ void update_rq_avg_idle(struct rq *rq)
 	rq->idle_stamp = 0;
 }
 
+/*
+ * Make the execution context the donor again once the old donor has been put
+ * and rq->curr has been set as the next task.
+ */
+static inline void proxy_set_curr_donor(struct rq *rq)
+{
+	/*
+	 * A pick that dropped the rq lock checks next_class after relocking to
+	 * catch a higher class wakeup, see rq_modified_above(). Don't lower it.
+	 */
+	if (sched_class_above(rq->curr->sched_class, rq->next_class))
+		rq->next_class = rq->curr->sched_class;
+	rq_set_donor(rq, rq->curr);
+	resched_curr(rq);
+}
+
 #ifdef CONFIG_SCHED_PROXY_EXEC
 static void zap_balance_callbacks(struct rq *rq);
 
@@ -3849,15 +3879,8 @@ static inline void proxy_reset_donor(struct rq *rq)
 	WARN_ON_ONCE(rq->donor == rq->curr);
 
 	put_prev_set_next_task(rq, rq->donor, rq->curr);
-	/*
-	 * A pick that dropped the rq lock checks next_class after relocking to
-	 * catch a higher class wakeup, see rq_modified_above(). Don't lower it.
-	 */
-	if (sched_class_above(rq->curr->sched_class, rq->next_class))
-		rq->next_class = rq->curr->sched_class;
-	rq_set_donor(rq, rq->curr);
+	proxy_set_curr_donor(rq);
 	zap_balance_callbacks(rq);
-	resched_curr(rq);
 }
 
 /*
@@ -11408,6 +11431,92 @@ struct sched_change_ctx *sched_change_begin(struct task_struct *p, unsigned int 
 	return ctx;
 }
 
+/*
+ * Drop the balance callbacks queued in front of @head. queue_balance_callback()
+ * adds to the head of the list and doesn't queue an entry twice, so these are
+ * the ones queued since rq->balance_callback was @head.
+ */
+static void zap_balance_callbacks_since(struct rq *rq,
+					struct balance_callback *head)
+{
+	struct balance_callback *cb = rq->balance_callback, *next;
+
+	lockdep_assert_rq_held(rq);
+
+	while (cb && cb != head) {
+		next = cb->next;
+		cb->next = NULL;
+		cb = next;
+	}
+	rq->balance_callback = cb;
+}
+
+/*
+ * Block a mutex-blocked task retained on the rq for proxy execution, because
+ * the class it is switching to does not accept blocked tasks.
+ *
+ * sched_change_begin() already dequeued @p from its old class and put it if
+ * it was the donor, so finish the job a sleeping dequeue would have done
+ * without going through a class again.
+ *
+ * The caller holds p->pi_lock, so @p cannot wake and migrate once
+ * __block_task() clears p->on_rq.
+ */
+static void sched_change_block_task(struct rq *rq, struct sched_change_ctx *ctx)
+{
+	struct task_struct *p = ctx->p;
+	unsigned long state = READ_ONCE(p->__state);
+
+	lockdep_assert_held(&p->pi_lock);
+
+	/* sched_info_dequeue() and psi_dequeue() below rely on DEQUEUE_SAVE. */
+	WARN_ON_ONCE(!(ctx->flags & DEQUEUE_SAVE));
+
+	if (WARN_ON_ONCE(state == TASK_RUNNING))
+		return;
+
+	/*
+	 * Hand the donor role back to the execution context before clearing
+	 * p->on_rq. This is proxy_reset_donor() without put_prev_task(), which
+	 * sched_change_begin() already did.
+	 *
+	 * Like proxy_reset_donor(), drop the balance callbacks that this
+	 * set_next_task() queued for a pick: the caller may run them with
+	 * other locks held, e.g., rt_mutex_setprio() under p->pi_lock, and
+	 * the resched_curr() in proxy_set_curr_donor() makes the next pick
+	 * queue them again. Keep the ones queued before, such as the pull
+	 * that switched_from_rt() or switched_from_dl() may have queued.
+	 *
+	 * If @p is rq->curr, __schedule() retained it and dropped the rq lock
+	 * while picking. Block it like any prev that blocks in __schedule():
+	 * keep it set, and let the pending pick put it.
+	 */
+	if (ctx->running && rq->curr != p) {
+		struct balance_callback *head = rq->balance_callback;
+		struct task_struct *curr = rq->curr;
+
+		__put_prev_set_next_dl_server(rq, p, curr);
+		curr->sched_class->set_next_task(rq, curr, SNT_PICK);
+		zap_balance_callbacks_since(rq, head);
+		proxy_set_curr_donor(rq);
+		ctx->running = false;
+	}
+
+	p->sched_contributes_to_load = task_state_contributes_to_load(state);
+
+	/* The DEQUEUE_SAVE in sched_change_begin() skipped these. */
+	sched_info_dequeue(rq, p);
+	psi_dequeue(p, DEQUEUE_SLEEP);
+
+	__block_task(rq, p);
+
+	/* sched_core_dequeue() skipped this for the DEQUEUE_SAVE dequeue. */
+	if (sched_core_enabled(rq))
+		sched_core_forceidle_resched(rq, 0);
+
+	ctx->queued = false;
+}
+
 void sched_change_end(struct sched_change_ctx *ctx)
 {
 	struct task_struct *p = ctx->p;
@@ -11420,8 +11529,15 @@ void sched_change_end(struct sched_change_ctx *ctx)
 	 */
 	WARN_ON_ONCE(p->sched_class != ctx->class && !(ctx->flags & ENQUEUE_CLASS));
 
-	if ((ctx->flags & ENQUEUE_CLASS) && p->sched_class->switching_to)
-		p->sched_class->switching_to(rq, p);
+	if ((ctx->flags & ENQUEUE_CLASS) && p->sched_class->switching_to) {
+		/*
+		 * A class that refuses retained proxy donors gets @p blocked
+		 * instead of enqueued, see struct sched_class::switching_to.
+		 */
+		if (!p->sched_class->switching_to(rq, p) &&
+		    ctx->queued && p->is_blocked)
+			sched_change_block_task(rq, ctx);
+	}
 
 	if (ctx->queued)
 		enqueue_task(rq, p, ctx->flags);
