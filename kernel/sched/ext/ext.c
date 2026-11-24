@@ -25,43 +25,6 @@
 DEFINE_RAW_SPINLOCK(scx_sched_lock);
 
 /*
- * Block a retained proxy donor, telling put_prev_task_scx() that the donor is
- * about to be dequeued and must not be reenqueued.
- */
-static void scx_block_proxy_donor(struct rq *rq, struct task_struct *p)
-{
-	rq->scx.flags |= SCX_RQ_PROXY_BLOCKING;
-	sched_proxy_block_task(rq, p);
-	rq->scx.flags &= ~SCX_RQ_PROXY_BLOCKING;
-}
-
-bool __scx_allow_proxy_exec(const struct task_struct *p)
-{
-	struct scx_sched *sch;
-
-	if (p->sched_class != &ext_sched_class)
-		return true;
-
-	sch = scx_task_sched(p);
-	return !sch || (sch->ops.flags & SCX_OPS_ENQ_BLOCKED);
-}
-
-/*
- * End retained proxy execution before changing @p's BPF scheduler ownership.
- * Called with @p's pi and rq locks held immediately before
- * sched_change_begin(). The caller must pass DEQUEUE_NOCLOCK so the rq clock
- * is updated only once.
- */
-void scx_prepare_task_sched_change(struct task_struct *p)
-{
-	lockdep_assert_held(&p->pi_lock);
-	lockdep_assert_rq_held(task_rq(p));
-
-	update_rq_clock(task_rq(p));
-	scx_block_proxy_donor(task_rq(p), p);
-}
-
-/*
  * NOTE: sched_ext is in the process of growing multiple scheduler support and
  * scx_root usage is in a transitional state. Naked dereferences are safe if the
  * caller is one of the tasks attached to SCX and explicit RCU dereference is
@@ -137,6 +100,7 @@ static bool scx_init_task_enabled;
 static bool scx_switching_all;
 DEFINE_STATIC_KEY_FALSE(__scx_switched_all);
 static DEFINE_STATIC_KEY_FALSE(__scx_tid_to_task_enabled);
+DEFINE_STATIC_KEY_FALSE(__scx_enq_blocked);
 
 /*
  * Gates cgroup ops delivery. Set at the end of the cgroup init phase of root
@@ -2254,7 +2218,7 @@ void scx_do_enqueue_task(struct rq *rq, struct task_struct *p, u64 enq_flags,
 	 * A full wakeup enqueue happens before is_blocked is cleared. Don't
 	 * report it as another blocked-donor admission.
 	 */
-	if ((sch->ops.flags & SCX_OPS_ENQ_BLOCKED) && p->is_blocked &&
+	if (static_branch_unlikely(&__scx_enq_blocked) && p->is_blocked &&
 	    !(enq_flags & SCX_ENQ_WAKEUP)) {
 		enq_flags |= SCX_ENQ_BLOCKED;
 	} else {
@@ -2636,12 +2600,8 @@ static void wakeup_preempt_scx(struct rq *rq, struct task_struct *p, int wake_fl
 	 */
 	if (p->sched_class == &ext_sched_class) {
 		if (sched_proxy_exec() && (wake_flags & WF_TTWU_RQ) &&
-		    p->is_blocked) {
-			struct scx_sched *sch = scx_task_sched(p);
-
-			if (sch && (sch->ops.flags & SCX_OPS_ENQ_BLOCKED))
-				resched_curr(rq);
-		}
+		    p->is_blocked && static_branch_unlikely(&__scx_enq_blocked))
+			resched_curr(rq);
 		return;
 	}
 
@@ -3596,7 +3556,6 @@ static void put_prev_task_scx(struct rq *rq, struct task_struct *p,
 	struct scx_sched *sch = scx_task_sched(p);
 	bool proxy_put = p->is_blocked && next == rq->idle &&
 			 (rq->scx.flags & SCX_RQ_PROXY_PENDING);
-	bool proxy_block = rq->scx.flags & SCX_RQ_PROXY_BLOCKING;
 	bool rescue_keep = false;
 
 	rq->scx.flags &= ~SCX_RQ_PROXY_PENDING;
@@ -3624,15 +3583,12 @@ static void put_prev_task_scx(struct rq *rq, struct task_struct *p,
 	if (next != p && (p->scx.flags & SCX_TASK_QUEUED) &&
 	    (p->scx.flags & SCX_TASK_RUN_TRACKED)) {
 		if (SCX_HAS_OP(sch, stopping))
-			SCX_CALL_OP_TASK(sch, stopping, rq, p, !proxy_block);
+			SCX_CALL_OP_TASK(sch, stopping, rq, p, true);
 
 		p->scx.flags &= ~SCX_TASK_RUN_TRACKED;
 	}
 
 	if (p->scx.flags & SCX_TASK_QUEUED) {
-		if (proxy_block)
-			goto switch_class;
-
 		set_task_runnable(rq, p);
 
 		/*
@@ -7303,6 +7259,7 @@ static void scx_root_disable(struct scx_sched *sch)
 
 	/* no task is on scx, turn off all the switches and flush in-progress calls */
 	static_branch_disable(&__scx_enabled);
+	static_branch_disable(&__scx_enq_blocked);
 	static_branch_disable(&__scx_is_cid_type);
 	if (sch->ops.flags & SCX_OPS_TID_TO_TASK)
 		static_branch_disable(&__scx_tid_to_task_enabled);
@@ -8247,6 +8204,21 @@ int scx_validate_ops(struct scx_sched *sch, const struct sched_ext_ops *ops)
 	}
 
 	/*
+	 * The root scheduler decides proxy donor admission for the whole
+	 * hierarchy, so that moving a task between schedulers never changes
+	 * whether a retained donor is admitted. If the root admits blocked
+	 * donors, every sub-sched must handle them. If it doesn't, no EXT task
+	 * is ever a retained donor and a sub-sched's SCX_OPS_ENQ_BLOCKED has
+	 * no effect.
+	 */
+	if (scx_parent(sch) &&
+	    (sch->ancestors[0]->ops.flags & SCX_OPS_ENQ_BLOCKED) &&
+	    !(ops->flags & SCX_OPS_ENQ_BLOCKED)) {
+		scx_error(sch, "SCX_OPS_ENQ_BLOCKED is required when the root scheduler sets it");
+		return -EINVAL;
+	}
+
+	/*
 	 * SCX_OPS_TID_TO_TASK is enabled by the root scheduler. A sub-sched
 	 * may set it to declare a dependency; reject if the root hasn't
 	 * enabled it.
@@ -8620,6 +8592,8 @@ static void scx_root_enable_workfn(struct kthread_work *work)
 	 * all eligible tasks.
 	 */
 	WRITE_ONCE(scx_switching_all, !(ops->flags & SCX_OPS_SWITCH_PARTIAL));
+	if (ops->flags & SCX_OPS_ENQ_BLOCKED)
+		static_branch_enable(&__scx_enq_blocked);
 	static_branch_enable(&__scx_enabled);
 
 	/*
